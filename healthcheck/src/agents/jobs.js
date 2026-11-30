@@ -138,6 +138,8 @@ async function checkGa4(ctx) {
     const r = await ctx.admiral.api('/api/ga4/insights?days=7', { token: ctx.admiral.tokenFor(admin) });
     if (r.status !== 200) return { ok: false, cause: `GA4-synken svarade HTTP ${r.status || r.error}${r.json?.error ? `: ${r.json.error}` : ''}` };
     if (r.json?.not_configured) return { ok: false, cause: 'GA4 är inte konfigurerat i Admiral (GA4_PROPERTY_ID/GA4_SERVICE_ACCOUNT_JSON)' };
+    const errs = r.json?.property_errors || [];
+    if (errs.length) return { ok: false, cause: `GA4-egendom ${errs.map((e) => `${e.property} svarar med fel: ${e.error}`).join('; ')}` };
     if (!r.json?.daily?.length) return { ok: false, cause: 'GA4 returnerade ingen data för senaste 7 dygnen' };
     return { ok: true };
   };

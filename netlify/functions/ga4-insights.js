@@ -2,13 +2,14 @@
  * Admiral — GA4 Insights
  * GET /api/ga4/insights?budget_plan_id=X&days=30
  * Hämtar sessions + boka-klick från Google Analytics 4 Data API.
- * Kräver env vars: GA4_PROPERTY_ID, GA4_SERVICE_ACCOUNT_JSON (base64)
+ * Kräver env vars: GA4_PROPERTY_ID (en eller flera, kommaseparerade), GA4_SERVICE_ACCOUNT_JSON (base64)
  * Valfri: GA4_BOKA_EVENT (default: boka_click)
  */
 import jwt from 'jsonwebtoken';
 import { createClient } from '@supabase/supabase-js';
 import { getCorsHeaders } from './lib/cors.js';
 import { modern } from './lib/modern.js';
+import { parsePropertyIds, runReports } from './lib/ga4.js';
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_KEY);
 
@@ -36,79 +37,6 @@ async function getGoogleToken(sa) {
   const d = await res.json();
   if (!d.access_token) throw new Error('GA4 auth misslyckades: ' + JSON.stringify(d));
   return d.access_token;
-}
-
-// Kör GA4 rapport
-async function runGA4Report(propertyId, accessToken, days, bokaEvent) {
-  const body = {
-    dateRanges: [{ startDate: `${days}daysAgo`, endDate: 'today' }],
-    dimensions:  [{ name: 'date' }],
-    metrics:     [{ name: 'sessions' }, { name: 'eventCount' }],
-    dimensionFilter: {
-      orGroup: {
-        expressions: [
-          { filter: { fieldName: 'sessionSource', stringFilter: { matchType: 'CONTAINS', value: 'facebook' } } },
-          { filter: { fieldName: 'sessionSource', stringFilter: { matchType: 'CONTAINS', value: 'instagram' } } },
-          { filter: { fieldName: 'sessionMedium', stringFilter: { matchType: 'CONTAINS', value: 'cpc' } } }
-        ]
-      }
-    }
-  };
-
-  // Separat rapport för boka-klick (specifikt event)
-  const bokaBody = {
-    dateRanges: [{ startDate: `${days}daysAgo`, endDate: 'today' }],
-    dimensions:  [{ name: 'date' }],
-    metrics:     [{ name: 'eventCount' }],
-    dimensionFilter: {
-      andGroup: {
-        expressions: [
-          { filter: { fieldName: 'eventName', stringFilter: { matchType: 'EXACT', value: bokaEvent } } },
-          {
-            orGroup: {
-              expressions: [
-                { filter: { fieldName: 'sessionSource', stringFilter: { matchType: 'CONTAINS', value: 'facebook' } } },
-                { filter: { fieldName: 'sessionSource', stringFilter: { matchType: 'CONTAINS', value: 'instagram' } } }
-              ]
-            }
-          }
-        ]
-      }
-    }
-  };
-
-  const base = `https://analyticsdata.googleapis.com/v1beta/properties/${propertyId}:runReport`;
-  const headers = { 'Authorization': `Bearer ${accessToken}`, 'Content-Type': 'application/json' };
-
-  const [sessRes, bokaRes] = await Promise.all([
-    fetch(base, { method: 'POST', headers, body: JSON.stringify(body) }),
-    fetch(base, { method: 'POST', headers, body: JSON.stringify(bokaBody) })
-  ]);
-
-  const [sessData, bokaData] = await Promise.all([sessRes.json(), bokaRes.json()]);
-
-  // Bygg dagsvis map
-  const sessMap = {};
-  for (const row of (sessData.rows || [])) {
-    const date = row.dimensionValues[0].value; // YYYYMMDD
-    const d = `${date.slice(0,4)}-${date.slice(4,6)}-${date.slice(6,8)}`;
-    sessMap[d] = parseInt(row.metricValues[0].value || 0);
-  }
-
-  const bokaMap = {};
-  for (const row of (bokaData.rows || [])) {
-    const date = row.dimensionValues[0].value;
-    const d = `${date.slice(0,4)}-${date.slice(4,6)}-${date.slice(6,8)}`;
-    bokaMap[d] = parseInt(row.metricValues[0].value || 0);
-  }
-
-  // Slå ihop
-  const allDates = new Set([...Object.keys(sessMap), ...Object.keys(bokaMap)]);
-  return [...allDates].sort().map(d => ({
-    date:        d,
-    sessions:    sessMap[d] || 0,
-    boka_clicks: bokaMap[d] || 0
-  }));
 }
 
 const handler = async (event) => {
@@ -151,7 +79,11 @@ const handler = async (event) => {
     const saJson = Buffer.from(process.env.GA4_SERVICE_ACCOUNT_JSON, 'base64').toString('utf8');
     const sa = JSON.parse(saJson);
     const accessToken = await getGoogleToken(sa);
-    const daily = await runGA4Report(process.env.GA4_PROPERTY_ID, accessToken, days, bokaEvent);
+    const propertyIds = parsePropertyIds(process.env.GA4_PROPERTY_ID);
+    const { daily, properties, errors } = await runReports(propertyIds, accessToken, days, bokaEvent);
+    if (errors.length === propertyIds.length) {
+      return { statusCode: 502, headers: cors, body: JSON.stringify({ error: errors.map((e) => `GA4 ${e.property}: ${e.error}`).join('; '), property_errors: errors }) };
+    }
 
     // Cacha i Supabase om budget_plan_id angivet
     if (budgetPlanId && daily.length) {
@@ -169,7 +101,11 @@ const handler = async (event) => {
       boka_clicks: daily.reduce((s, d) => s + d.boka_clicks, 0)
     };
 
-    return { statusCode: 200, headers: cors, body: JSON.stringify({ daily, totals, boka_event: bokaEvent }) };
+    return {
+      statusCode: 200,
+      headers: cors,
+      body: JSON.stringify({ daily, totals, boka_event: bokaEvent, properties, ...(errors.length ? { property_errors: errors } : {}) })
+    };
   } catch (e) {
     return { statusCode: 500, headers: cors, body: JSON.stringify({ error: e.message }) };
   }
