@@ -42,8 +42,12 @@ export function buildConfig(env = process.env) {
       chromePath: env.CHROME_PATH || null,
     },
     chroma: {
-      url: env.CHROMA_URL || null,
-      container: env.CHROMA_CONTAINER || null,
+      url: env.CHROMA_URL || null, // bara för kontrollen att porten inte nås utifrån
+    },
+    sofia: {
+      container: env.SOFIA_CONTAINER || null,
+      agent: env.SOFIA_AGENT || 'main',
+      probe: env.SOFIA_MEMORY_PROBE || null,
     },
     timeouts: {
       agentMs: Number(env.HC_AGENT_TIMEOUT_MS || 180_000),
