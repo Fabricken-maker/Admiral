@@ -3,18 +3,16 @@
 //  - nightly-health-check (07:00 UTC) → health_reports varje dygn
 //  - budget-adjust (06:00 UTC) → spend_log per aktiv plan och dygn, inga meta_api-fel
 //  - GA4-synk → /api/ga4/insights levererar data
-//  - ChromaDB (Sofias minne på VPS:en) → svarar och växer
+//  - Sofias minne (OpenClaws minnesindex) → svarar, täcker alla minnesfiler, sökbart (se jobs-memory.js)
+//  - ChromaDB (oanvänd container utan inloggning på VPS:en) → nås inte utifrån
 //  - weekly-sync (05:15 UTC) → weekly_metrics har senaste avslutade vecka, inga synkfel
 //  - campaign-discovery (04:15 UTC) → kampanjer med spend har en aktiv budgetplan (se jobs-plans.js)
 //  - godkännandeflödet (Modul D) → inga godkännanden som fastnat, inga overifierade skrivningar,
 //    inga ändringar i Meta utan godkännande (se jobs-approvals.js)
 // budget-adjust och nightly-health-check startas aldrig om av modulen:
 // budget-adjust ändrar budgetar i Meta och nightly-health-check skickar mejl/webhooks.
-// Tillåten reparation: omstart av ChromaDB-containern om den inte svarar.
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { pass, fail, skip } from '../lib/result.js';
-import { fetchJson } from '../lib/http.js';
+// Tillåten reparation: omindexering av Sofias minne när indexet ligger efter filerna.
+import { pass, fail } from '../lib/result.js';
 import { addDays, completedWeekStarts, stockholmMidnight } from '../lib/time.js';
 import { checkApprovals } from './jobs-approvals.js';
 import { exposedOn } from '../lib/exposure.js';
@@ -22,9 +20,9 @@ import { checkTokenNotices } from './jobs-notices.js';
 import { checkReviews } from './jobs-reviews.js';
 import { checkFatigue } from './jobs-fatigue.js';
 import { checkPlanCoverage } from './jobs-plans.js';
+import { checkSofiaMemory } from './jobs-memory.js';
 
 const A = 'jobs';
-const run$ = promisify(execFile);
 
 const utcDate = (d = new Date()) => d.toISOString().slice(0, 10);
 // Dygn (UTC) som ett dagligt jobb schemalagt kl hourUtc borde ha hunnit köra.
@@ -40,7 +38,8 @@ export async function run(ctx) {
     checkNightly(ctx),
     checkBudgetAdjust(ctx),
     checkGa4(ctx),
-    checkChroma(ctx),
+    checkSofiaMemory(ctx),
+    checkChromaExposure(ctx),
     checkWeeklySync(ctx),
     checkApprovals(ctx),
     checkTokenNotices(ctx),
@@ -146,72 +145,14 @@ async function checkGa4(ctx) {
   return r.ok ? pass(A, id) : fail(A, id, r.cause, { where: 'netlify/functions/ga4-insights.js', recheck });
 }
 
-async function checkChroma(ctx) {
-  const { config, supabase } = ctx;
-  if (!config.chroma.url) return skip(A, 'jobs.chromadb', 'CHROMA_URL saknas i modulens konfiguration');
-  const base = config.chroma.url.replace(/\/$/, '');
-  const heartbeat = async () => {
-    const r = await fetchJson(`${base}/api/v2/heartbeat`, { timeoutMs: 10_000 });
-    return r.ok ? { ok: true } : { ok: false, cause: `ChromaDB svarar inte (${r.status ? `HTTP ${r.status}` : r.error})` };
-  };
-
-  const out = [];
-  const hb = await heartbeat();
-  if (!hb.ok) {
-    const result = fail(A, 'jobs.chromadb svarar', hb.cause, { where: `ChromaDB ${base}`, recheck: heartbeat });
-    if (config.chroma.container) {
-      result.action = await restartChroma(ctx, heartbeat);
-      result.human = !result.action.ok;
-    }
-    out.push(result);
-    return out;
-  }
-  out.push(pass(A, 'jobs.chromadb svarar'));
-
-  // ChromaDB har ingen inloggning: den får bara nås från servern själv (127.0.0.1).
-  const port = Number(new URL(base).port || 80);
+// ChromaDB-containern används inte men körs utan inloggning: den får bara nås från
+// servern själv (127.0.0.1).
+async function checkChromaExposure(ctx) {
+  const { config } = ctx;
+  if (!config.chroma.url) return [];
+  const port = Number(new URL(config.chroma.url).port || 80);
   const open = await exposedOn(port);
-  out.push(open.length
+  return open.length
     ? fail(A, 'jobs.chromadb stängd utåt', `ChromaDB nås utan inloggning på serverns publika adress ${open.map((a) => `${a}:${port}`).join(', ')}`, { where: '/docker/openclaw-b7n2/docker-compose.yml (ports för chroma ska vara 127.0.0.1:8000:8000)' })
-    : pass(A, 'jobs.chromadb stängd utåt'));
-
-  // Färskhet: antal poster ska ha ökat sedan körningen för minst 6 dagar sedan.
-  const col = `${base}/api/v2/tenants/default_tenant/databases/default_database/collections`;
-  const list = await fetchJson(col, { timeoutMs: 10_000 });
-  if (!list.ok) return [...out, fail(A, 'jobs.chromadb samlingar', `Kunde inte lista ChromaDB-samlingar (HTTP ${list.status || list.error})`, { where: `ChromaDB ${base}` })];
-  let total = 0;
-  for (const c of list.json || []) {
-    const n = await fetchJson(`${col}/${c.id}/count`, { timeoutMs: 10_000 });
-    total += Number(n.json) || 0;
-  }
-  ctx.metrics.chroma_total = total;
-  const cutoff = new Date(Date.now() - 6 * 86400000).toISOString();
-  const [prev] = await supabase.select('admiral_healthchecks', `select=started_at,metrics&metrics->>chroma_total=not.is.null&started_at=lte.${cutoff}&order=started_at.desc&limit=1`).catch(() => []);
-  const id = 'jobs.chromadb färsk data';
-  if (!prev) out.push(pass(A, id, { baseline: true }));
-  else {
-    const before = Number(prev.metrics.chroma_total);
-    if (total < before) out.push(fail(A, id, `ChromaDB har ${total} poster, ${before - total} färre än ${prev.started_at.slice(0, 10)}`, { where: `ChromaDB ${base}` }));
-    else if (total === before) out.push(fail(A, id, `ChromaDB har inte fått några nya poster sedan ${prev.started_at.slice(0, 10)} (${total} poster)`, { where: `ChromaDB ${base} (Sofias minne)` }));
-    else out.push(pass(A, id));
-  }
-  return out;
-}
-
-async function restartChroma(ctx, heartbeat) {
-  const name = ctx.config.chroma.container;
-  const action = { kind: 'restart', description: `Startade om containern ${name}` };
-  if (ctx.dryRun) return { ...action, ok: false, skipped: 'torrkörning' };
-  try {
-    const { stdout } = await run$('docker', ['inspect', '-f', '{{.State.Status}}', name], { timeout: 15_000 });
-    action.before = { status: stdout.trim() };
-    await run$('docker', ['restart', name], { timeout: 60_000 });
-    for (let i = 0; i < 10; i++) {
-      await new Promise((r) => setTimeout(r, 3000));
-      if ((await heartbeat()).ok) return { ...action, ok: true, after: { status: 'running' } };
-    }
-    return { ...action, ok: false, error: 'ChromaDB svarar inte efter omstart' };
-  } catch (e) {
-    return { ...action, ok: false, error: e.message };
-  }
+    : pass(A, 'jobs.chromadb stängd utåt');
 }
