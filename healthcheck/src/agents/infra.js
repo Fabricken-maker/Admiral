@@ -153,6 +153,7 @@ async function checkMetaTokens(ctx) {
       out.push(fail(A, id, `Kunde inte kontrollera Meta-token för ${who}: ${e.message}`, { where, recheck }));
       continue;
     }
+    out.push(await checkTokenDate(ctx, row, who, state));
     const v = verdict(state);
     if (v.ok) { out.push(pass(A, id)); continue; }
 
@@ -170,6 +171,45 @@ async function checkMetaTokens(ctx) {
     out.push(result);
   }
   return out;
+}
+
+// Admirals utgångsdatum (meta_tokens.expires_at) ska stämma med Metas. Meta förlänger token som
+// används; ett inaktuellt datum får Admiral att spärra ett token som gäller. Tillåten reparation:
+// rätta datumet till Metas (en felaktig mappning mellan Meta-fält och Admiral-fält).
+const DATE_TOLERANCE_MS = 86400000;
+const asUtc = (v) => new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(String(v)) ? v : `${String(v).replace(' ', 'T')}Z`);
+
+export function tokenDateMismatch(dbExpires, metaExpires, valid) {
+  if (!valid || !metaExpires || !dbExpires) return null;
+  const db = asUtc(dbExpires);
+  return Math.abs(metaExpires.getTime() - db.getTime()) > DATE_TOLERANCE_MS ? { db, meta: metaExpires } : null;
+}
+
+async function checkTokenDate(ctx, row, who, state) {
+  const id = `infra.meta-token datum user ${row.user_id}`;
+  const mismatch = tokenDateMismatch(state.dbExpires, state.exp, state.d.is_valid);
+  if (!mismatch) return pass(A, id);
+  const day = (d) => d.toISOString().slice(0, 10);
+  const recheck = async () => {
+    const [cur] = await ctx.supabase.select('meta_tokens', `select=expires_at&id=eq.${row.id}`);
+    const m = tokenDateMismatch(cur?.expires_at, state.exp, true);
+    return m ? { ok: false, cause: `utgångsdatumet är fortfarande ${day(m.db)}, Meta anger ${day(m.meta)}` } : { ok: true };
+  };
+  const result = fail(A, id, `Admiral har ${day(mismatch.db)} som utgångsdatum för Meta-token för ${who}, men Meta anger ${day(mismatch.meta)}`, {
+    where: `meta_tokens user_id ${row.user_id} (expires_at)`, human: false, recheck,
+  });
+  const action = { kind: 'resync', description: `Rättade utgångsdatumet för Meta-token för ${who} till Metas`, table: 'meta_tokens', row_id: row.id, before: { expires_at: state.dbExpires }, after: { expires_at: state.exp.toISOString().replace('Z', '') } };
+  if (ctx.dryRun) result.action = { ...action, ok: false, skipped: 'torrkörning' };
+  else {
+    try {
+      await ctx.supabase.patch('meta_tokens', `id=eq.${row.id}`, { expires_at: action.after.expires_at });
+      result.action = { ...action, ok: true };
+    } catch (e) {
+      result.action = { ...action, ok: false, error: e.message };
+    }
+  }
+  result.human = !result.action.ok;
+  return result;
 }
 
 // Modul D: Meta-token ska ligga krypterade i Supabase Vault. Ett okrypterat token flyttas dit

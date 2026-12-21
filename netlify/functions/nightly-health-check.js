@@ -5,7 +5,8 @@
  */
 import { createClient } from '@supabase/supabase-js';
 import { sendEmail, buildAdminDailyReport } from './lib/send-email.js';
-import { healthFinding, sendTokenNotice } from './lib/token-notice.js';
+import { healthFinding, sendTokenNotice, swedishDate } from './lib/token-notice.js';
+import { syncTokenExpiry } from './lib/token-expiry.js';
 import { fireWebhook } from './lib/fire-webhooks.js';
 import { readToken } from './lib/token-store.js';
 import { modern } from './lib/modern.js';
@@ -66,16 +67,43 @@ const handler = async () => {
     const userId = userToken.user_id;
     const findings = [];
 
-    // ── 1. Kontrollera tokenets giltighetstid ─────────────────
+    // ── 1. Utgångsdatumet från Meta ──────────────────────────
+    // Meta förlänger token som används; datumet i meta_tokens rättas så att Admiral inte
+    // spärrar ett token som fortfarande gäller.
+    let metaValid = true;
     try {
-      if (userToken.expires_at) {
+      const sync = await syncTokenExpiry({
+        supabase, userId,
+        accessToken: userToken.access_token,
+        expiresAt: userToken.expires_at,
+        appId: process.env.META_APP_ID,
+        appSecret: process.env.META_APP_SECRET,
+      });
+      metaValid = sync.valid;
+      if (!sync.valid) {
+        findings.push({ severity: 'critical', category: 'token', message: 'Meta-kopplingen är ogiltig enligt Meta. Koppla om Meta i Admiral.', details: { meta_valid: false } });
+      } else if (sync.changed) {
+        userToken.expires_at = sync.expiresAt;
+        findings.push({
+          severity: 'info', category: 'token_sync',
+          message: `Utgångsdatum för Meta-kopplingen hämtat från Meta: ${sync.before ? `${swedishDate(sync.before)} → ` : ''}${swedishDate(sync.expiresAt)}`,
+          details: { before: sync.before, after: sync.expiresAt },
+        });
+      }
+    } catch (e) {
+      console.error(`[nightly-health-check] Utgångsdatum från Meta för användare ${userId}: ${e.message}`);
+    }
+
+    // ── 2. Kontrollera tokenets giltighetstid ─────────────────
+    try {
+      if (userToken.expires_at && metaValid) {
         findings.push({ category: 'token', ...healthFinding(userToken.expires_at) });
       }
     } catch (e) {
       findings.push({ severity: 'critical', category: 'token', message: `Kunde inte verifiera Meta-token: ${e.message}` });
     }
 
-    // ── 2. Kontrollera att budget-adjust körde idag ───────────
+    // ── 3. Kontrollera att budget-adjust körde idag ───────────
     try {
       const { data: plans } = await supabase
         .from('budget_plans')
@@ -86,7 +114,7 @@ const handler = async () => {
       if (!plans?.length) {
         findings.push({ severity: 'info', category: 'budget', message: 'Inga aktiva budgetplaner' });
       } else {
-        // ── 3. Kontrollera pacing per plan ──────────────────────
+        // ── 4. Kontrollera pacing per plan ──────────────────────
         for (const plan of plans) {
           const { data: log } = await supabase
             .from('spend_log')
