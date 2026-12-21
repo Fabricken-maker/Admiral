@@ -112,3 +112,29 @@ test('målgruppsdiagrammet måste visa exakt /api/meta/audience', () => {
   assert.equal(evaluateAudience(chart(['25-34'], [100]), null).ok, false, 'diagram utan data från API:t');
   assert.equal(evaluateAudience(null, { enough: false, groups: [] }).ok, true, 'inget diagram vid för lite data');
 });
+
+test('browserless-sessionen begär längre tid än standardens 30 s, token behålls', async () => {
+  const { withSessionTimeout, SESSION_TIMEOUT_MS } = await import('../src/agents/ui.js');
+  const url = new URL(withSessionTimeout('ws://localhost:32768?token=abc'));
+  assert.equal(url.searchParams.get('token'), 'abc');
+  assert.equal(url.searchParams.get('timeout'), String(SESSION_TIMEOUT_MS));
+  assert.ok(SESSION_TIMEOUT_MS < 180_000, 'måste vara kortare än agentens tidsgräns');
+  assert.equal(new URL(withSessionTimeout('ws://h:1?token=a&timeout=60000')).searchParams.get('timeout'), '60000');
+});
+
+test('webbläsare som dör prövas en gång till; andra fel prövas inte om', async () => {
+  const { renderWithRetry } = await import('../src/agents/ui.js');
+  let calls = 0;
+  const ok = await renderWithRetry(async () => { calls++; if (calls === 1) throw new Error('Navigating frame was detached'); return 'snap'; }, { waitMs: 0 });
+  assert.equal(ok, 'snap');
+  assert.equal(calls, 2);
+
+  calls = 0;
+  await assert.rejects(renderWithRetry(async () => { calls++; throw new Error('Protocol error (Runtime.callFunctionOn): Target closed'); }, { waitMs: 0 }),
+    /webbläsaren avbröt sessionen 2 gånger: Protocol error/);
+  assert.equal(calls, 2);
+
+  calls = 0;
+  await assert.rejects(renderWithRetry(async () => { calls++; throw new Error('Cannot read properties of undefined'); }, { waitMs: 0 }), /Cannot read properties/);
+  assert.equal(calls, 1);
+});

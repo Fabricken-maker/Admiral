@@ -19,7 +19,7 @@ export async function run(ctx) {
   const admin = await ctx.getAdminUser();
   if (!admin) return [fail(A, 'ui.admin', 'Admin-kontot saknas — dashboarden kunde inte renderas', { where: 'Supabase users' })];
 
-  const snapshot = await renderDashboard(ctx, admin);
+  const snapshot = await renderWithRetry(() => renderDashboard(ctx, admin));
   const html = (await admiral.api('/dashboard.html')).text || '';
   const where = (needle, label) => {
     const idx = html.indexOf(needle);
@@ -29,10 +29,39 @@ export async function run(ctx) {
   return evaluate(snapshot, where);
 }
 
+// Browserless avbryter en session efter 30 s om inget annat begärs. Kl 03 laddar
+// dashboarden långsammare (kalla funktioner, långsamma Meta-svar) och klipptes då mitt i.
+export const SESSION_TIMEOUT_MS = 150_000; // under agentens tidsgräns på 3 min
+
+export function withSessionTimeout(endpoint, ms = SESSION_TIMEOUT_MS) {
+  const url = new URL(endpoint);
+  if (!url.searchParams.has('timeout')) url.searchParams.set('timeout', String(ms));
+  return url.toString();
+}
+
+// Fel som betyder att webbläsaren eller sessionen dog, inte att dashboarden är trasig.
+const BROWSER_GONE = /detached|Target closed|Session closed|Protocol error|Connection closed|socket hang up|ECONNRESET|WebSocket|429/i;
+
+export async function renderWithRetry(render, { attempts = 2, waitMs = 3000 } = {}) {
+  let lastErr;
+  for (let i = 1; i <= attempts; i++) {
+    try {
+      return await render();
+    } catch (e) {
+      lastErr = e;
+      if (!BROWSER_GONE.test(String(e?.message)) || i === attempts) break;
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+  }
+  throw new Error(attempts > 1 && BROWSER_GONE.test(String(lastErr?.message))
+    ? `webbläsaren avbröt sessionen ${attempts} gånger: ${lastErr.message}`
+    : lastErr?.message);
+}
+
 async function renderDashboard(ctx, admin) {
   const { config, admiral } = ctx;
   const browser = config.browser.wsEndpoint
-    ? await puppeteer.connect({ browserWSEndpoint: config.browser.wsEndpoint })
+    ? await puppeteer.connect({ browserWSEndpoint: withSessionTimeout(config.browser.wsEndpoint) })
     : await puppeteer.launch({ executablePath: config.browser.chromePath, headless: true, args: ['--no-sandbox'] });
 
   const snap = { consoleErrors: [], pageErrors: [], failedRequests: [], badResponses: [], blockedWrites: [], api: {} };
