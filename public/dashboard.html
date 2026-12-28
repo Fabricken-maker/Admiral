@@ -1265,7 +1265,6 @@
         <nav class="topbar-nav">
           <a href="/dashboard.html" class="nav-tab active">Dashboard</a>
           <a href="/admin.html" class="nav-tab" id="nav-admin" style="display:none">Admin</a>
-          <a href="/black-friday.html" class="nav-tab" id="nav-bf" style="display:none;color:#f5c542;font-weight:700">Black Friday</a>
         </nav>
         </div>
         <div class="topbar-right">
@@ -1542,6 +1541,15 @@
           <div id="goals-list"></div>
         </div>
 
+        <!-- AVSLUTADE KAMPANJER -->
+        <div class="panel" id="ended-panel" style="display:none">
+          <div class="panel-head">
+            <span class="panel-title">🏁 Avslutade kampanjer</span>
+            <span style="font-size:.65rem;color:var(--t40);margin-left:.6rem">Slutsiffror, uppdateras inte längre</span>
+          </div>
+          <div id="ended-list"></div>
+        </div>
+
         <!-- FÖRSÄLJNINGSTRATT -->
         <div class="panel" id="funnel-panel" style="display:none">
           <div class="panel-head">
@@ -1714,8 +1722,6 @@
           document.getElementById('admin-link').style.display = 'block';
           document.getElementById('nav-admin').style.display = 'inline-flex';
         }
-        // Black Friday-vyn: admin och DB Golf (user 6)
-        if (email === 'admin@admiralai.se' || user.id === 6) document.getElementById('nav-bf').style.display = 'inline-flex';
       } catch(e) {}
     })();
 
@@ -2253,6 +2259,7 @@
     checkTokenStatus();
     loadInsights();
     loadGoals();
+    loadEnded();
     loadFunnel();
     loadAssets();
 
@@ -2676,7 +2683,7 @@
       btn.disabled = true;
       tlLoaded = false; // återladda timeline vid nästa öppning
       notifLoaded = false;
-      await Promise.all([loadAccounts(), loadDailyReport(), checkTokenStatus(), loadInsights(), loadGoals(), loadFunnel(), loadAssets(), loadWeekly(true), loadProposals(), loadReviewsCard(), loadCampaigns(_selectedAccountId), loadAudience()]);
+      await Promise.all([loadAccounts(), loadDailyReport(), checkTokenStatus(), loadInsights(), loadGoals(), loadEnded(), loadFunnel(), loadAssets(), loadWeekly(true), loadProposals(), loadReviewsCard(), loadCampaigns(_selectedAccountId), loadAudience()]);
       setTimeout(() => { btn.classList.remove('spinning'); btn.disabled = false; }, 600);
     }
 
@@ -2784,6 +2791,73 @@
         }).join('');
       } catch (e) { console.error('loadGoals:', e); }
     }
+
+    // Avslutade kampanjer: i dag bara Black Friday 2026 (DB Golf / TeeBox). Syns för admin och DB Golf.
+    async function loadEnded() {
+      try {
+        const user = JSON.parse(localStorage.getItem('user') || '{}');
+        if (user.email !== 'admin@admiralai.se' && user.id !== 6) return;
+        const res = await fetch('/api/black-friday', { headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` } });
+        if (!res.ok) return;
+        const c = await res.json();
+        const kr = (n, dec = 0) => n == null ? '—' : Number(n).toLocaleString('sv-SE', { minimumFractionDigits: dec, maximumFractionDigits: dec }) + ' kr';
+        const int = n => Math.round(n || 0).toLocaleString('sv-SE');
+        const day = d => new Date(d + 'T12:00:00').toLocaleDateString('sv-SE', { day: 'numeric', month: 'short' }).replace(/\./g, '');
+        const stat = (label, value, sub = '', color = '') => `<div style="background:rgba(255,255,255,.03);border:1px solid var(--border);border-radius:8px;padding:.6rem .75rem">
+          <div style="font-size:.62rem;color:var(--t40);text-transform:uppercase;letter-spacing:.06em">${label}</div>
+          <div style="font-size:1.15rem;font-weight:700;margin-top:.15rem${color ? ';color:' + color : ''}">${value}</div>
+          ${sub ? `<div style="font-size:.65rem;color:var(--t40);margin-top:.1rem">${sub}</div>` : ''}
+        </div>`;
+        const t = c.totals, sp = c.spend, sa = c.sales;
+        const row = (label, value, strong) => `<div style="display:flex;justify-content:space-between;font-size:.72rem;padding:.2rem 0;${strong ? 'font-weight:600;border-top:1px solid var(--border);margin-top:.2rem;padding-top:.4rem' : 'color:var(--t60)'}"><span>${label}</span><span>${value}</span></div>`;
+        document.getElementById('ended-list').innerHTML = `<div style="background:var(--t04);border:1px solid var(--border);border-radius:10px;padding:1rem">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:.85rem;gap:.6rem;flex-wrap:wrap">
+            <div>
+              <div style="font-weight:600">${escapeHtml(c.title)} · ${escapeHtml(c.offer)}</div>
+              <div style="font-size:.65rem;color:var(--t40);margin-top:.15rem">${escapeHtml(c.customer)} · ${day(c.period.from)} – ${day(c.period.to)}</div>
+            </div>
+            <span style="font-size:.65rem;background:rgba(255,255,255,.06);border:1px solid var(--border);color:var(--t60);padding:.25rem .6rem;border-radius:6px">Avslutad</span>
+          </div>
+
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:.6rem">
+            ${stat('Sålda kort', int(sa.cards), sa.cards ? 'intäkt ' + kr(sa.revenue) : 'inga köp inlagda', '#34d399')}
+            ${stat('Annonskostnad', kr(sp.during), 'under erbjudandet')}
+            ${stat('Visningar', int(t.impressions), int(t.reach) + ' personer')}
+            ${stat('Länkklick', int(t.link_clicks), kr(t.cpc, 2) + ' per klick')}
+            ${stat('Besök på bokningssidan', int(t.landing_views), kr(t.cost_per_landing_view, 2) + ' per besök')}
+            ${stat('Kostnad per kort', kr(sa.cost_per_card), sa.roas ? 'ROAS ' + sa.roas.toFixed(2).replace('.', ',') + '×' : 'ROAS saknas')}
+          </div>
+
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:1rem;margin-top:1rem">
+            <div>
+              <div style="font-size:.7rem;font-weight:600;margin-bottom:.35rem">Annonskostnad</div>
+              ${row('Under erbjudandet (' + day(c.period.from) + ' – ' + day(c.period.to) + ')', kr(sp.during, 2))}
+              ${row(escapeHtml(sp.before_label), kr(sp.before, 2))}
+              ${row(escapeHtml(sp.after_label), kr(sp.after, 2))}
+              ${row('Totalt', kr(sp.all, 2), true)}
+              ${row('Budget', kr(c.budget))}
+              ${sp.over_budget > 0 ? `<div style="font-size:.68rem;color:#f87171;margin-top:.3rem">${kr(sp.over_budget, 2)} över budget. Annonserna fortsatte leverera efter att erbjudandet tog slut.</div>` : ''}
+            </div>
+            <div style="overflow-x:auto">
+              <div style="font-size:.7rem;font-weight:600;margin-bottom:.35rem">Per annons, under erbjudandet</div>
+              <table style="width:100%;border-collapse:collapse;font-size:.7rem">
+                <thead><tr style="color:var(--t40);text-align:right">
+                  <th style="text-align:left;font-weight:500;padding:.2rem 0">Annons</th><th style="font-weight:500">Kostnad</th><th style="font-weight:500">Visningar</th><th style="font-weight:500">Länkklick</th><th style="font-weight:500">Kr/klick</th>
+                </tr></thead>
+                <tbody>${c.ads.map(a => `<tr style="text-align:right;border-top:1px solid var(--border)">
+                  <td style="text-align:left;padding:.25rem .5rem .25rem 0;white-space:nowrap">${escapeHtml(a.name.replace(/^TB_BF_/, ''))} <span style="color:var(--t40)">${a.role === 'warm' ? 'varm' : 'kall'}</span></td>
+                  <td>${kr(a.spend, 2)}</td><td>${int(a.impressions)}</td><td>${int(a.link_clicks)}</td><td>${kr(a.cpc, 2)}</td>
+                </tr>`).join('')}</tbody>
+              </table>
+            </div>
+          </div>
+
+          <div style="margin-top:.85rem;padding-top:.7rem;border-top:1px solid var(--border);font-size:.68rem;color:var(--t40)">Annonssiffrorna är slutsiffror ur Meta Annonshanteraren, avlästa ${escapeHtml(c.read_at)}. Köpen gjordes i MATCHi, där pixeln inte mäter, och är inlagda för hand: alla sålda kort räknas, oavsett om köparen kom från en annons. Kostnad per kort och ROAS räknas på all annonskostnad för Black Friday-annonserna.</div>
+        </div>`;
+        document.getElementById('ended-panel').style.display = 'block';
+      } catch (e) { console.error('loadEnded:', e); }
+    }
+    window.loadEnded = loadEnded;
 
     function closeGoalsModal() {
       document.querySelectorAll('.goals-modal-wrap').forEach(el => el.remove());

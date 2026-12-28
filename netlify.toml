@@ -191,6 +191,13 @@
   status = 200
   force = true
 
+# Den gamla kampanjsidan är borttagen: sammanfattningen ligger i dashboarden.
+[[redirects]]
+  from = "/black-friday.html"
+  to = "/dashboard.html"
+  status = 302
+  force = true
+
 [[redirects]]
   from = "/api/black-friday"
   to = "/.netlify/functions/black-friday"
