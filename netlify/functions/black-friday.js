@@ -1,16 +1,14 @@
 /**
- * Admiral — Black Friday-vyn (DB Golf / TeeBox)
- * GET /api/black-friday          → siffror för kampanjen (endast läsning från Meta)
- * GET /api/black-friday?demo=1   → (admin) exempeldata för att se utseendet
+ * Admiral — Black Friday 2026 (DB Golf / TeeBox), avslutad kampanj
+ * GET /api/black-friday → sammanfattning: frysta slutsiffror från Meta + sålda kort ur manual_conversions.
  *
- * Åtkomst: admin och DB Golf (user 6). Skriver aldrig till Meta.
+ * Åtkomst: admin och DB Golf (user 6). Anropar inte Meta.
  */
 import jwt from 'jsonwebtoken';
 import { createClient } from '@supabase/supabase-js';
 import { getCorsHeaders } from './lib/cors.js';
 import { modern } from './lib/modern.js';
-import { tokensForCustomer } from './lib/token-store.js';
-import { BF, buildView, demoInput, fetchBlackFriday } from './lib/black-friday.js';
+import { BF, buildSummary } from './lib/black-friday.js';
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_KEY);
 const ADMIN_EMAIL = process.env.ADMIRAL_ADMIN_EMAIL || 'admin@admiralai.se';
@@ -22,7 +20,7 @@ async function bfSales() {
     .select('conversion_date, courses_sold, revenue_sek, notes, budget_plans!inner(campaign_name, user_id)')
     .eq('budget_plans.user_id', BF.userId)
     .in('budget_plans.campaign_name', Object.values(BF.campaignNames))
-    .gte('conversion_date', BF.insightsSince);
+    .gte('conversion_date', BF.salesSince);
   if (error) throw new Error(`Kunde inte läsa köpen: ${error.message}`);
   return data || [];
 }
@@ -44,15 +42,8 @@ const handler = async (event) => {
   }
   if (!isAdmin && userId !== BF.userId) return json(403, { error: 'Åtkomst nekad' });
 
-  if (event.queryStringParameters?.demo) {
-    if (!isAdmin) return json(403, { error: 'Åtkomst nekad' });
-    return json(200, buildView(demoInput()));
-  }
-
   try {
-    const tokens = await tokensForCustomer(supabase, BF.userId);
-    if (!tokens.length) return json(403, { error: 'Inget giltigt Meta-token för DB Golf', meta_not_connected: true });
-    return json(200, await fetchBlackFriday({ tokens, sales: await bfSales() }));
+    return json(200, buildSummary(await bfSales()));
   } catch (err) {
     return json(502, { error: err.message });
   }
